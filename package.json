@@ -1,6 +1,6 @@
 {
   "name": "@heavendotdev/mastra",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Heaven (heaven.dev) Computers for Mastra workspaces",
   "type": "module",
   "exports": {
