@@ -1,10 +1,9 @@
-import { randomUUID } from "node:crypto";
-import type { ExecStream } from "@heavendotdev/sdk";
+import type { SandboxJob } from "@heavendotdev/sdk";
 import { ProcessHandle, SandboxProcessManager } from "@mastra/core/workspace";
 import type { SpawnProcessOptions, CommandResult } from "@mastra/core/workspace";
 import type { HeavenSandbox } from "./index.js";
 
-function quote(value: string) {
+export function quote(value: string) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
@@ -15,57 +14,51 @@ function invocation(command: string, options: SpawnProcessOptions, directory?: s
       throw new Error("Invalid environment variable name.");
     if (value !== undefined) env.push(quote(key + "=" + value));
   }
+  const timeout = options.timeout ?? 0;
+  if (!Number.isFinite(timeout) || timeout < 0) throw new Error("Invalid command timeout.");
+  const deadline = timeout ? ["timeout", "-k", "1s", String(timeout / 1000) + "s"] : [];
   const cwd = options.cwd ?? directory;
   return (
     (cwd ? "cd -- " + quote(cwd) + " && " : "") +
-    ["exec env", ...env, "sh -c", quote(command)].join(" ")
+    ["exec env", ...env, ...deadline, "sh -c", quote(command)].join(" ")
   );
 }
 
 class HeavenProcess extends ProcessHandle {
-  readonly pid = randomUUID();
+  readonly pid: string;
   exitCode: number | undefined;
   readonly done: Promise<CommandResult>;
 
   constructor(
-    private readonly run: ExecStream,
+    private readonly run: SandboxJob,
     options: SpawnProcessOptions,
-    private readonly stop: AbortController,
-    readonly timed?: AbortSignal,
   ) {
     super(options);
-    this.done = this.collect();
+    this.pid = run.job;
+    this.done = this.collect(options);
     void this.done.catch(() => {});
   }
 
-  private async collect(): Promise<CommandResult> {
+  private async collect(options: SpawnProcessOptions): Promise<CommandResult> {
     const start = Date.now();
-    const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
-    const emit = (stream: "stdout" | "stderr", data: string) => {
-      if (!data) return;
-      if (stream === "stdout") this.emitStdout(data);
-      else this.emitStderr(data);
-    };
-    try {
-      for await (const { stream, data } of this.run)
-        emit(stream, decoders[stream].decode(data, { stream: true }));
-      if (this.run.exitCode === undefined) throw new Error("Command ended without an exit status.");
-      this.exitCode = this.run.exitCode;
-    } catch (error) {
-      this.exitCode = 137;
-      if (!this.stop.signal.aborted && !this.timed?.aborted) throw error;
-    } finally {
-      emit("stdout", decoders.stdout.decode());
-      emit("stderr", decoders.stderr.decode());
+    const signal = options.abortSignal;
+    const decoder = new TextDecoder();
+    for await (const bytes of this.run.stream(0, { signal })) {
+      const text = decoder.decode(bytes, { stream: true });
+      if (text) this.emitStdout(text);
     }
+    const tail = decoder.decode();
+    if (tail) this.emitStdout(tail);
+    const job = await this.run.wait({ signal });
+    if (job.exitCode === undefined) throw new Error("Command ended without an exit status.");
+    this.exitCode = job.exitCode;
     return {
       success: this.exitCode === 0,
       exitCode: this.exitCode,
       stdout: this.stdout,
       stderr: this.stderr,
       executionTimeMs: Date.now() - start,
-      killed: this.stop.signal.aborted || this.timed?.aborted,
-      timedOut: this.timed?.aborted,
+      timedOut: !!options.timeout && this.exitCode === 124,
     };
   }
 
@@ -73,9 +66,8 @@ class HeavenProcess extends ProcessHandle {
     return this.done;
   }
   async kill() {
-    if (this.exitCode !== undefined || this.stop.signal.aborted) return false;
-    this.stop.abort();
-    return true;
+    // Disconnecting from a job does not stop it on Heaven.
+    return false;
   }
   async sendStdin(): Promise<void> {
     throw new Error("Heaven exec has no interactive stdin.");
@@ -85,18 +77,12 @@ class HeavenProcess extends ProcessHandle {
 export class HeavenProcesses extends SandboxProcessManager<HeavenSandbox> {
   async spawn(command: string, options: SpawnProcessOptions = {}) {
     if (options.stdinMode === "pipe") throw new Error("Heaven exec has no interactive stdin.");
-    const stop = new AbortController();
-    const timed =
-      options.timeout && options.timeout > 0 ? AbortSignal.timeout(options.timeout) : undefined;
-    const signals = [stop.signal];
-    if (timed) signals.push(timed);
-    if (options.abortSignal) signals.push(options.abortSignal);
-    const run = await this.sandbox.client.execStream(
-      this.sandbox.computerId,
+    options.abortSignal?.throwIfAborted();
+    const run = await this.sandbox.sandbox.exec(
       invocation(command, options, this.sandbox.workingDirectory),
-      { signal: AbortSignal.any(signals) },
+      { wait: false, signal: options.abortSignal },
     );
-    const handle = new HeavenProcess(run, options, stop, timed);
+    const handle = new HeavenProcess(run, options);
     this._tracked.set(handle.pid, handle);
     return handle;
   }

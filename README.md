@@ -1,28 +1,30 @@
-# Heaven (heaven.dev) for Mastra
+# Heaven for Mastra
 
-Run Mastra workspace commands on a persistent Linux Computer in a Heaven pool. Configure the host application with a Heaven credential in `HEAVEN_API_KEY` or pass an SDK client. It needs Node.js 22.13 or newer and `@mastra/core` 1.87 or a later 1.x.
+[Heaven](https://heaven.dev) provides fast, reliable, and cheap sandboxes for coding agents. Run a Mastra workspace in its own Linux VM. Use Node.js 22.13 or newer and `@mastra/core` 1.87 or later in the 1.x series.
 
-```sh
-npm install @heavendotdev/mastra
-```
+Install `npm install @heavendotdev/mastra`. Set `HEAVEN_API_KEY` to a [project key](https://heaven.dev/docs/keys) in the host environment or supply an SDK client. Check your [budget](https://heaven.dev/docs/spending). Grant lifecycle, exec, logs, result and file permissions for the operations you use.
 
 ```ts
-import { Workspace } from '@mastra/core/workspace';
-import { HeavenSandbox } from '@heavendotdev/mastra';
+import { Workspace } from "@mastra/core/workspace";
+import { HeavenSandbox } from "@heavendotdev/mastra";
 
-const sandbox = new HeavenSandbox({ pool: 'my-pool' });
+const sandbox = new HeavenSandbox({ size: "small", seconds: 300 });
 const workspace = new Workspace({ sandbox });
 try {
   await workspace.init();
-  const result = await sandbox.executeCommand('uname', ['-s']);
+  const result = await sandbox.executeCommand!("uname", ["-s"]);
   console.log(result.stdout);
 } finally {
   await sandbox.destroy();
 }
 ```
 
-Supply `organization` if your credential reaches several organizations. Each instance creates its own Computer. A name collision fails. Keep the instance to stop and restart the same Computer with its files intact. Destroy deletes it by its Heaven ID. The API credential stays in the application.
+## Upgrading from 0.1
 
-Commands stream stdout and stderr for up to one hour. Managed processes accept closed stdin. Read files through shell commands and upload bytes with `writeFiles`. Call `snapshot()` to save the Computer’s disk. Interactive stdin, filesystem mounts, desktop control, creating a new sandbox from a Mastra checkpoint, and port publishing are outside this adapter.
+Use a project key in place of pool and organization options. Each instance creates its own sandbox. A name collision fails. Access the SDK handle through `sandbox.sandbox` after starting it. Keep the instance to stop and restart with files intact. Stopping ends processes. Destroy deletes the sandbox by its stable ID.
+
+Use `/work` for project files. Upload up to 1 MiB per file with `writeFiles`. After an explicit stop, `await sandbox.snapshot("baseline")` creates a separate named disk save. This can include credentials. The save outlives sandbox deletion and needs explicit cleanup. Mastra checkpoint restoration is unavailable.
+
+Run one foreground job per sandbox at a time. Heaven combines stdout and stderr into `stdout`. Long output can be truncated, so redirect full logs to a file. Set a command timeout in milliseconds for a guest deadline. The sandbox run limit is separate. Aborting a local read leaves the job running. Individual remote kill and interactive stdin are unavailable. Use the job ID to [check a job](https://heaven.dev/docs/jobs) after a disconnect.
 
 See the [Heaven SDK guide](https://heaven.dev/docs/sdks).
