@@ -13,12 +13,19 @@ import type {
 } from "@mastra/core/workspace";
 import { HeavenProcesses, quote } from "./process-manager.js";
 
+function clientFromEnv(): Heaven {
+  const apiKey = process.env.HEAVEN_API_KEY?.trim();
+  if (!apiKey) throw new Error("Set HEAVEN_API_KEY to a project key or supply a Heaven client.");
+  return new Heaven({ apiKey });
+}
+
 export interface HeavenSandboxOptions extends Omit<MastraSandboxOptions, "processes"> {
   size?: "small" | "medium" | "large";
   /** Maximum run time for each start, in seconds. */
   seconds?: number;
   /** New sandbox name. An existing name is never adopted. */
   id?: string;
+  /** Supply a client or set HEAVEN_API_KEY. The adapter never selects a local CLI login. */
   client?: Heaven;
   instructions?: InstructionsOption;
 }
@@ -48,7 +55,7 @@ export class HeavenSandbox extends MastraSandbox {
     this.size = options.size;
     this.seconds = options.seconds;
     this.instructions = options.instructions;
-    this.client = options.client ?? new Heaven();
+    this.client = options.client ?? clientFromEnv();
   }
 
   get sandbox(): Sandbox {

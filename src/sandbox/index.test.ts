@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Heaven, HeavenError, Sandbox, SandboxJob } from "@heavendotdev/sdk";
 import { HeavenSandbox } from "./index.js";
 
@@ -24,6 +24,28 @@ function fixture() {
   const sandbox = new HeavenSandbox({ id: "my-project", client, size: "small", seconds: 300 });
   return { sandbox, client, create, queued, running, stopped, wait, remove, cancel };
 }
+
+describe("project credentials", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([undefined, "", " \t "])("requires a nonempty key without an explicit client (%j)", (value) => {
+    vi.stubEnv("HEAVEN_API_KEY", value);
+    expect(() => new HeavenSandbox()).toThrow(/HEAVEN_API_KEY/);
+  });
+
+  it("accepts a configured key", () => {
+    vi.stubEnv("HEAVEN_API_KEY", "test");
+    expect(new HeavenSandbox().client).toBeInstanceOf(Heaven);
+  });
+
+  it("uses the supplied client without requiring an environment key", () => {
+    vi.stubEnv("HEAVEN_API_KEY", undefined);
+    const client = new Heaven({ apiKey: "test" });
+    expect(new HeavenSandbox({ client }).client).toBe(client);
+  });
+});
 
 describe("HeavenSandbox", () => {
   it("coalesces starts and destroys only the sandbox it created", async () => {

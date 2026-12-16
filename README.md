@@ -2,7 +2,7 @@
 
 [Heaven](https://heaven.dev) provides fast, reliable, and cheap sandboxes for coding agents. Run a Mastra workspace in its own Linux VM. Use Node.js 22.13 or newer and `@mastra/core` 1.87 or later in the 1.x series.
 
-Install `npm install @heavendotdev/mastra`. Set `HEAVEN_API_KEY` to a [project key](https://heaven.dev/docs/keys) in the host environment or supply an SDK client. Check your [budget](https://heaven.dev/docs/spending). Grant lifecycle, exec, logs, result and file permissions for the operations you use.
+Install `npm install @heavendotdev/mastra`. Set `HEAVEN_API_KEY` to a [project key](https://heaven.dev/docs/keys) in the host environment or supply a configured client from Heaven SDK 0.7 or 0.8. Without a client, the adapter rejects a missing or blank key before it can use a local CLI login. Check your [budget](https://heaven.dev/docs/spending). Grant lifecycle, exec, logs, result and file permissions for the operations you use.
 
 ```ts
 import { Workspace } from "@mastra/core/workspace";
