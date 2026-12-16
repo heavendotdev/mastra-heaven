@@ -6,14 +6,13 @@ import { HeavenSandbox } from "../dist/index.js";
 export async function check({ afterStart = async () => {} } = {}) {
   const sandbox = new HeavenSandbox({
     id: "sbx-test-m-" + randomUUID().slice(0, 10),
-    pool: process.env.HEAVEN_POOL,
-    organization: process.env.HEAVEN_ORGANIZATION,
+    seconds: 300,
   });
   const workspace = new Workspace({ sandbox });
   try {
     await workspace.init();
     await sandbox.ensureRunning();
-    await afterStart(sandbox.computerId);
+    await afterStart(sandbox.sandbox.id);
     const uname = await sandbox.executeCommand("uname", ["-s"]);
     assert.equal(uname.stdout.trim(), "Linux");
     const bytes = Buffer.from([0, 10, 127, 128, 255]);
@@ -26,9 +25,9 @@ export async function check({ afterStart = async () => {} } = {}) {
       env: { CHECK: "hello" },
       cwd: "/tmp",
     });
-    assert.equal(err.stderr.trim(), "hello");
+    assert.equal(err.stdout.trim(), "hello");
     assert.equal(err.exitCode, 7);
-    console.log(sandbox.id, "Linux, binary file, argv, stderr and exit status passed");
+    console.log(sandbox.id, "Linux, binary file, argv, combined output and exit status passed");
   } finally {
     await sandbox.destroy();
   }

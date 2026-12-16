@@ -1,5 +1,6 @@
+import { posix } from "node:path";
 import { randomUUID } from "node:crypto";
-import { Heaven, HeavenError, type OperationResult } from "@heavendotdev/sdk";
+import { Heaven, HeavenError, type Sandbox } from "@heavendotdev/sdk";
 import { MastraSandbox, SandboxAbortError, validateSandboxFileMode } from "@mastra/core/workspace";
 import type {
   InstructionsOption,
@@ -10,12 +11,13 @@ import type {
   SandboxFileInput,
   WriteFilesOptions,
 } from "@mastra/core/workspace";
-import { HeavenProcesses } from "./process-manager.js";
+import { HeavenProcesses, quote } from "./process-manager.js";
 
 export interface HeavenSandboxOptions extends Omit<MastraSandboxOptions, "processes"> {
-  pool: string;
-  organization?: string;
-  /** New Computer name. An existing name is never adopted. */
+  size?: "small" | "medium" | "large";
+  /** Maximum run time for each start, in seconds. */
+  seconds?: number;
+  /** New sandbox name. An existing name is never adopted. */
   id?: string;
   client?: Heaven;
   instructions?: InstructionsOption;
@@ -28,91 +30,79 @@ export class HeavenSandbox extends MastraSandbox {
   status: ProviderStatus = "pending";
   readonly client: Heaven;
   declare readonly processes: HeavenProcesses;
-  private readonly pool: string;
-  private readonly organization?: string;
-  private ownedId?: string;
-  private creation?: string;
+  private readonly size?: string;
+  private readonly seconds?: number;
+  private box?: Sandbox;
   private requestId = randomUUID();
-  private stopped = false;
   private createdAt = new Date();
   private readonly instructions?: InstructionsOption;
 
-  constructor(options: HeavenSandboxOptions) {
-    super({ ...options, name: "HeavenSandbox", processes: new HeavenProcesses() });
+  constructor(options: HeavenSandboxOptions = {}) {
+    super({
+      workingDirectory: "/work",
+      ...options,
+      name: "HeavenSandbox",
+      processes: new HeavenProcesses(),
+    });
     this.id = options.id ?? "mastra-" + randomUUID().slice(0, 12);
-    this.pool = options.pool;
+    this.size = options.size;
+    this.seconds = options.seconds;
     this.instructions = options.instructions;
-    this.organization = options.organization;
     this.client = options.client ?? new Heaven();
   }
 
-  get computerId(): string {
-    if (!this.ownedId) throw new Error("Start the sandbox before using its Computer.");
-    return this.ownedId;
-  }
-
-  private async waitForChange(id: string) {
-    const op = await this.client.operations.wait(id);
-    if (op.state !== "complete") throw new Error(op.message ?? "Computer operation " + op.state);
+  get sandbox(): Sandbox {
+    if (!this.box) throw new Error("Start the sandbox before using it.");
+    return this.box;
   }
 
   async start(): Promise<SandboxStartResult> {
-    if (!this.ownedId) {
-      const result = await this.client.computers.create(
-        {
-          name: this.id,
-          pool: this.pool,
-          organization: this.organization,
-        },
-        { requestId: this.requestId },
-      );
-      if (!("operation" in result) || !result.operation.computer_id)
-        throw new Error("Missing Computer operation.");
-      this.ownedId = result.operation.computer_id;
-      this.creation = result.operation.id;
-      this.createdAt = result.operation.created_at
-        ? new Date(result.operation.created_at)
-        : new Date();
+    const restarting = this.box?.status.persistence === "files";
+    if (!this.box) {
+      // Retain the operation ID across ambiguous replies. Never adopt by name.
+      this.box = await this.client.sandboxes.create({
+        name: this.id,
+        size: this.size,
+        seconds: this.seconds,
+        requestId: this.requestId,
+        wait: false,
+      });
+      this.createdAt = this.box.createdAt ? new Date(this.box.createdAt) : new Date();
     }
-    if (this.creation) {
-      await this.waitForChange(this.creation);
-      this.creation = undefined;
-      return { outcome: "created" };
+    if (this.box.status.persistence === "files") {
+      this.box = await this.box.start({ seconds: this.seconds, wait: false });
     }
-    if (this.stopped) {
-      await this.waitForChange((await this.client.computers.start(this.computerId)).operation.id);
-      this.stopped = false;
-    }
-    return { outcome: "connected" };
+    this.box = await this.box.wait();
+    return { outcome: restarting ? "connected" : "created" };
   }
 
   async stop(): Promise<void> {
-    if (this.ownedId && !this.stopped) {
-      await this.processes.killAll();
-      await this.waitForChange((await this.client.computers.stop(this.ownedId)).operation.id);
-      this.stopped = true;
+    if (this.box && this.box.status.phase === "running") {
+      this.box = await this.box.stop();
       this.status = "stopped";
     }
   }
 
   async destroy(): Promise<void> {
-    if (!this.ownedId) return;
-    await this.processes.killAll();
+    if (!this.box) return;
     try {
-      const result = await this.client.computers.delete(this.ownedId);
-      const item = result.results?.[0];
-      if (item?.error?.kind !== "not_found") {
-        if (!item?.operation || item.error)
-          throw new Error(item?.error?.message ?? "Missing deletion operation.");
-        await this.waitForChange(item.operation.id);
+      if (this.box.status.phase === "queued") {
+        try {
+          this.box = await this.box.cancel();
+        } catch (error) {
+          if (!(error instanceof HeavenError && error.status === 409)) throw error;
+          // Dispatch beat cancellation. Only follow the accepted ticket.
+          this.box = await this.client.sandboxes.ticket(this.box.ticket);
+        }
       }
+      if (this.box.status.phase !== "closed" || this.box.status.persistence)
+        await this.box.delete();
     } catch (error) {
       if (!(error instanceof HeavenError && error.kind === "not_found")) throw error;
     }
-    this.ownedId = undefined;
-    this.creation = undefined;
+    this.box = undefined;
+    this.lastSnapshot = undefined;
     this.requestId = randomUUID();
-    this.stopped = false;
     this.status = "destroyed";
   }
 
@@ -123,7 +113,20 @@ export class HeavenSandbox extends MastraSandbox {
       signal?.throwIfAborted();
       await this.ensureRunning();
       for (const { path, content, mode } of files) {
-        await this.client.files.upload(this.computerId, path, content, { mode, signal });
+        const target = posix.resolve(this.workingDirectory ?? "/work", path);
+        const parent = await this.sandbox.exec("mkdir -p -- " + quote(posix.dirname(target)), {
+          signal,
+        });
+        if (parent.exitCode !== 0) throw new Error(parent.text || "Cannot create directory.");
+        const bytes = typeof content === "string" ? Buffer.from(content) : content;
+        await this.sandbox.writeFile(target, bytes, { signal });
+        if (mode !== undefined) {
+          const chmod = await this.sandbox.exec(
+            "chmod " + mode.toString(8) + " -- " + quote(target),
+            { signal },
+          );
+          if (chmod.exitCode !== 0) throw new Error(chmod.text || "Cannot set file mode.");
+        }
       }
     } catch (error) {
       if (signal?.aborted) throw new SandboxAbortError("writeFiles", signal.reason);
@@ -131,13 +134,14 @@ export class HeavenSandbox extends MastraSandbox {
     }
   }
 
-  async snapshot(): Promise<void> {
-    await this.ensureRunning();
-    const result = await this.client.command<OperationResult>("snapshot create", {
-      computer: this.computerId,
-    });
-    await this.waitForChange(result.data.operation.id);
+  async snapshot(name = "mastra-" + randomUUID().slice(0, 12)): Promise<void> {
+    if (this.sandbox.status.persistence !== "files")
+      throw new Error("Stop the sandbox before taking a disk snapshot.");
+    await this.sandbox.snapshot(name, { waitForDurable: true });
+    this.lastSnapshot = name;
   }
+
+  private lastSnapshot?: string;
 
   getInfo(): SandboxInfo {
     return {
@@ -146,13 +150,13 @@ export class HeavenSandbox extends MastraSandbox {
       provider: this.provider,
       status: this.status,
       createdAt: this.createdAt,
-      metadata: this.ownedId ? { computerId: this.ownedId } : {},
+      metadata: this.box ? { sandboxId: this.box.id, snapshot: this.lastSnapshot } : {},
     };
   }
 
   getInstructions(): string {
     const defaultInstructions =
-      "Run shell commands in a persistent Linux Computer. Files survive a stop and start.";
+      "Run one shell command at a time in a Linux sandbox. Keep project files in /work. Stopping ends processes and saves the disk.";
     if (typeof this.instructions === "function") return this.instructions({ defaultInstructions });
     return this.instructions ?? defaultInstructions;
   }

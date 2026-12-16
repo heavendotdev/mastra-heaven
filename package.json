@@ -1,7 +1,7 @@
 {
   "name": "@heavendotdev/mastra",
-  "version": "0.1.1",
-  "description": "Heaven (heaven.dev) Computers for Mastra workspaces",
+  "version": "0.2.0",
+  "description": "Fast, reliable, and cheap Linux sandboxes for coding agents in Mastra workspaces",
   "type": "module",
   "exports": {
     ".": {
@@ -22,7 +22,7 @@
     "test:live": "node examples/live.mjs"
   },
   "dependencies": {
-    "@heavendotdev/sdk": "^0.1.2"
+    "@heavendotdev/sdk": "^0.7.0"
   },
   "peerDependencies": {
     "@mastra/core": ">=1.87.0-0 <2.0.0-0"
