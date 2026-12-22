@@ -21,7 +21,7 @@ function clientFromEnv(): Heaven {
 
 export interface HeavenSandboxOptions extends Omit<MastraSandboxOptions, "processes"> {
   size?: "small" | "medium" | "large";
-  /** Maximum run time for each start, in seconds. */
+  /** Stop the sandbox this many seconds after each start. Its files are kept. Default: no limit. */
   seconds?: number;
   /** New sandbox name. An existing name is never adopted. */
   id?: string;
@@ -64,27 +64,27 @@ export class HeavenSandbox extends MastraSandbox {
   }
 
   async start(): Promise<SandboxStartResult> {
-    const restarting = this.box?.status.persistence === "files";
+    const restarting = this.box?.state === "stopped";
     if (!this.box) {
-      // Retain the operation ID across ambiguous replies. Never adopt by name.
+      // Retain the idempotency key across ambiguous replies. Never adopt by name.
       this.box = await this.client.sandboxes.create({
         name: this.id,
         size: this.size,
-        seconds: this.seconds,
-        requestId: this.requestId,
+        stopAfterSeconds: this.seconds,
+        idempotencyKey: this.requestId,
         wait: false,
       });
-      this.createdAt = this.box.createdAt ? new Date(this.box.createdAt) : new Date();
+      this.createdAt = new Date(this.box.createdAt);
     }
-    if (this.box.status.persistence === "files") {
-      this.box = await this.box.start({ seconds: this.seconds, wait: false });
+    if (this.box.state === "stopped") {
+      this.box = await this.box.start({ stopAfterSeconds: this.seconds, wait: false });
     }
     this.box = await this.box.wait();
     return { outcome: restarting ? "connected" : "created" };
   }
 
   async stop(): Promise<void> {
-    if (this.box && this.box.status.phase === "running") {
+    if (this.box && this.box.state === "running") {
       this.box = await this.box.stop();
       this.status = "stopped";
     }
@@ -93,19 +93,10 @@ export class HeavenSandbox extends MastraSandbox {
   async destroy(): Promise<void> {
     if (!this.box) return;
     try {
-      if (this.box.status.phase === "queued") {
-        try {
-          this.box = await this.box.cancel();
-        } catch (error) {
-          if (!(error instanceof HeavenError && error.status === 409)) throw error;
-          // Dispatch beat cancellation. Only follow the accepted ticket.
-          this.box = await this.client.sandboxes.ticket(this.box.ticket);
-        }
-      }
-      if (this.box.status.phase !== "closed" || this.box.status.persistence)
-        await this.box.delete();
+      // By its ID, in any state. A queued start is cancelled.
+      await this.box.delete();
     } catch (error) {
-      if (!(error instanceof HeavenError && error.kind === "not_found")) throw error;
+      if (!(error instanceof HeavenError && error.code === "not_found")) throw error;
     }
     this.box = undefined;
     this.lastSnapshot = undefined;
@@ -124,7 +115,7 @@ export class HeavenSandbox extends MastraSandbox {
         const parent = await this.sandbox.exec("mkdir -p -- " + quote(posix.dirname(target)), {
           signal,
         });
-        if (parent.exitCode !== 0) throw new Error(parent.text || "Cannot create directory.");
+        if (parent.exitCode !== 0) throw new Error(parent.stderr || "Cannot create directory.");
         const bytes = typeof content === "string" ? Buffer.from(content) : content;
         await this.sandbox.writeFile(target, bytes, { signal });
         if (mode !== undefined) {
@@ -132,7 +123,7 @@ export class HeavenSandbox extends MastraSandbox {
             "chmod " + mode.toString(8) + " -- " + quote(target),
             { signal },
           );
-          if (chmod.exitCode !== 0) throw new Error(chmod.text || "Cannot set file mode.");
+          if (chmod.exitCode !== 0) throw new Error(chmod.stderr || "Cannot set file mode.");
         }
       }
     } catch (error) {
@@ -142,9 +133,9 @@ export class HeavenSandbox extends MastraSandbox {
   }
 
   async snapshot(name = "mastra-" + randomUUID().slice(0, 12)): Promise<void> {
-    if (this.sandbox.status.persistence !== "files")
+    if (this.sandbox.state !== "stopped")
       throw new Error("Stop the sandbox before taking a disk snapshot.");
-    await this.sandbox.snapshot(name, { waitForDurable: true });
+    await this.sandbox.snapshot(name);
     this.lastSnapshot = name;
   }
 

@@ -1,28 +1,60 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Heaven, HeavenError, Sandbox, SandboxJob } from "@heavendotdev/sdk";
+import { Heaven, Sandbox, SandboxJob, type SandboxState } from "@heavendotdev/sdk";
 import { HeavenSandbox } from "./index.js";
+
+function job(client: Heaven, box: Sandbox, state: SandboxJob["state"], exitCode?: number, stdout = "") {
+  return new SandboxJob(client, box, {
+    sandbox: "owned",
+    job: "j",
+    state,
+    reason: null,
+    exit_code: exitCode ?? null,
+    stdout,
+    stderr: "",
+    encoding: "utf-8",
+    truncated: false,
+    stdout_bytes: stdout.length,
+    stderr_bytes: 0,
+    next: "",
+  });
+}
 
 function fixture() {
   const client = new Heaven({ apiKey: "test" });
-  function box(phase: string, persistence?: "files") {
+  function box(state: SandboxState) {
     return new Sandbox(client, {
       sandbox: "owned",
-      ticket: "ticket",
-      pending: phase === "queued",
-      phase,
-      persistence,
+      name: "my-project",
+      state,
+      reason: null,
+      run: "run",
+      size: "small",
+      nested: false,
+      template: null,
+      template_digest: null,
+      labels: {},
+      protected: false,
+      created_at: "2026-12-22T00:00:00Z",
+      queued_at: null,
+      queue_expires_at: null,
+      started_at: null,
+      stopped_at: null,
+      stop_at: null,
+      idle_timeout_seconds: null,
+      idle_pause_at: null,
+      cost: null,
     });
   }
   const queued = box("queued");
   const running = box("running");
-  const stopped = box("closed", "files");
-  const gone = box("closed");
+  const stopped = box("stopped");
+  const gone = box("deleted");
   const create = vi.spyOn(client.sandboxes, "create").mockResolvedValue(queued);
   const wait = vi.spyOn(queued, "wait").mockResolvedValue(running);
   const remove = vi.spyOn(running, "delete").mockResolvedValue(gone);
-  const cancel = vi.spyOn(queued, "cancel").mockResolvedValue(gone);
+  const discard = vi.spyOn(queued, "delete").mockResolvedValue(gone);
   const sandbox = new HeavenSandbox({ id: "my-project", client, size: "small", seconds: 300 });
-  return { sandbox, client, create, queued, running, stopped, wait, remove, cancel };
+  return { sandbox, client, create, queued, running, stopped, wait, remove, discard };
 }
 
 describe("project credentials", () => {
@@ -55,9 +87,9 @@ describe("HeavenSandbox", () => {
     expect(create).toHaveBeenCalledWith({
       name: "my-project",
       size: "small",
-      seconds: 300,
+      stopAfterSeconds: 300,
       wait: false,
-      requestId: expect.any(String),
+      idempotencyKey: expect.any(String),
     });
     expect(sandbox.getInfo().metadata?.sandboxId).toBe("owned");
     await sandbox.destroy();
@@ -67,15 +99,15 @@ describe("HeavenSandbox", () => {
 
   it("leaves a conflicting name alone", async () => {
     const { create, remove, sandbox, client } = fixture();
-    const connect = vi.spyOn(client.sandboxes, "connect");
+    const get = vi.spyOn(client.sandboxes, "get");
     create.mockRejectedValue(new Error("name already in use"));
     await expect(sandbox.start()).rejects.toThrow("name already in use");
     await sandbox.destroy();
     expect(remove).not.toHaveBeenCalled();
-    expect(connect).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
   });
 
-  it("reuses the request ID after losing the first reply", async () => {
+  it("reuses the idempotency key after losing the first reply", async () => {
     const { create, sandbox } = fixture();
     create.mockRejectedValueOnce(new Error("lost reply"));
     await expect(sandbox.start()).rejects.toThrow("lost reply");
@@ -83,16 +115,13 @@ describe("HeavenSandbox", () => {
     expect(create.mock.calls[0]).toEqual(create.mock.calls[1]);
   });
 
-  it.each([true, false])("cleans up after a wait failure, dispatch race %s", async (race) => {
-    const { sandbox, client, wait, remove, cancel, running } = fixture();
+  it("deletes the start that it stopped waiting for", async () => {
+    const { sandbox, wait, remove, discard } = fixture();
     wait.mockRejectedValueOnce(new Error("interrupted"));
-    const ticket = vi.spyOn(client.sandboxes, "ticket").mockResolvedValue(running);
-    if (race) cancel.mockRejectedValueOnce(new HeavenError("conflict", "running", { status: 409 }));
     await expect(sandbox.start()).rejects.toThrow("interrupted");
     await sandbox.destroy();
-    expect(cancel).toHaveBeenCalledOnce();
-    expect(remove).toHaveBeenCalledTimes(race ? 1 : 0);
-    if (race) expect(ticket).toHaveBeenCalledWith("ticket");
+    expect(discard).toHaveBeenCalledOnce();
+    expect(remove).not.toHaveBeenCalled();
   });
 
   it("requires an explicit stop for a disk snapshot and restarts the same disk", async () => {
@@ -107,9 +136,9 @@ describe("HeavenSandbox", () => {
     expect(stop).not.toHaveBeenCalled();
     await sandbox.stop();
     await sandbox.snapshot("baseline");
-    expect(snapshot).toHaveBeenCalledWith("baseline", { waitForDurable: true });
+    expect(snapshot).toHaveBeenCalledWith("baseline");
     await sandbox.start();
-    expect(start).toHaveBeenCalledWith({ seconds: 300, wait: false });
+    expect(start).toHaveBeenCalledWith({ stopAfterSeconds: 300, wait: false });
     expect(create).toHaveBeenCalledOnce();
     expect(sandbox.getInfo().metadata).toEqual({ sandboxId: "owned", snapshot: "baseline" });
   });
@@ -121,11 +150,11 @@ describe("HeavenSandbox", () => {
   });
 
   it("preserves binary data and quotes the target path", async () => {
-    const { sandbox, running } = fixture();
+    const { sandbox, client, running } = fixture();
     const upload = vi.spyOn(running, "writeFile").mockResolvedValue(1);
     const exec = vi
       .spyOn(running, "exec")
-      .mockResolvedValue(new SandboxJob(running, { job: "j", pending: false, exit_code: 0 }));
+      .mockResolvedValue(job(client, running, "finished", 0));
     const bytes = Buffer.from([255]);
     await sandbox.writeFiles([{ path: "a b/file", content: bytes, mode: 0o600 }]);
     expect(upload).toHaveBeenCalledWith("/work/a b/file", bytes, { signal: undefined });
@@ -135,22 +164,20 @@ describe("HeavenSandbox", () => {
     ]);
   });
 
-  it("uses one job and returns combined streamed UTF-8 output with its final exit code", async () => {
-    const { sandbox, running } = fixture();
-    const job = new SandboxJob(running, { job: "j", pending: true });
-    const exec = vi.spyOn(running, "exec").mockResolvedValue(job);
-    vi.spyOn(job, "stream").mockImplementation(async function* () {
-      yield Uint8Array.from([0xc3]);
-      yield Uint8Array.from([0xa9]);
+  it("uses one job and returns combined streamed output with its final exit code", async () => {
+    const { sandbox, client, running } = fixture();
+    const started = job(client, running, "running");
+    const exec = vi.spyOn(running, "exec").mockResolvedValue(started);
+    vi.spyOn(started, "stream").mockImplementation(async function* () {
+      yield job(client, running, "running", undefined, "one ");
+      yield job(client, running, "finished", 7, "two");
     });
-    vi.spyOn(job, "wait").mockResolvedValue(
-      new SandboxJob(running, { job: "j", pending: false, exit_code: 7 }),
-    );
+    vi.spyOn(started, "wait").mockResolvedValue(job(client, running, "finished", 7));
     if (!sandbox.executeCommand) throw new Error("Missing execution support");
     const result = await sandbox.executeCommand("uname", ["-s"], { timeout: 5000 });
     expect(exec).toHaveBeenCalledOnce();
-    expect(exec.mock.calls[0][0]).toContain("timeout -k 1s 5s");
-    expect(result.stdout).toBe("é");
+    expect(exec.mock.calls[0][0]).toMatch(/^exec 2>&1; .*timeout -k 1s 5s/);
+    expect(result.stdout).toBe("one two");
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(7);
   });

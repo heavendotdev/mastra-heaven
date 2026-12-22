@@ -19,6 +19,8 @@ function invocation(command: string, options: SpawnProcessOptions, directory?: s
   const deadline = timeout ? ["timeout", "-k", "1s", String(timeout / 1000) + "s"] : [];
   const cwd = options.cwd ?? directory;
   return (
+    // One stream, in the order it was written.
+    "exec 2>&1; " +
     (cwd ? "cd -- " + quote(cwd) + " && " : "") +
     ["exec env", ...env, ...deadline, "sh -c", quote(command)].join(" ")
   );
@@ -34,7 +36,7 @@ class HeavenProcess extends ProcessHandle {
     options: SpawnProcessOptions,
   ) {
     super(options);
-    this.pid = run.job;
+    this.pid = run.id;
     this.done = this.collect(options);
     void this.done.catch(() => {});
   }
@@ -42,13 +44,7 @@ class HeavenProcess extends ProcessHandle {
   private async collect(options: SpawnProcessOptions): Promise<CommandResult> {
     const start = Date.now();
     const signal = options.abortSignal;
-    const decoder = new TextDecoder();
-    for await (const bytes of this.run.stream(0, { signal })) {
-      const text = decoder.decode(bytes, { stream: true });
-      if (text) this.emitStdout(text);
-    }
-    const tail = decoder.decode();
-    if (tail) this.emitStdout(tail);
+    for await (const { stdout } of this.run.stream(undefined, { signal })) this.emitStdout(stdout);
     const job = await this.run.wait({ signal });
     if (job.exitCode === undefined) throw new Error("Command ended without an exit status.");
     this.exitCode = job.exitCode;

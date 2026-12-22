@@ -1,6 +1,6 @@
 {
   "name": "@heavendotdev/mastra",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Fast, reliable, and cheap Linux sandboxes for coding agents in Mastra workspaces",
   "type": "module",
   "exports": {
@@ -22,7 +22,7 @@
     "test:live": "node examples/live.mjs"
   },
   "dependencies": {
-    "@heavendotdev/sdk": "^0.7.0 || ^0.8.0"
+    "@heavendotdev/sdk": "^0.12.0"
   },
   "peerDependencies": {
     "@mastra/core": ">=1.87.0-0 <2.0.0-0"
